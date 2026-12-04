@@ -58,6 +58,28 @@ test('the old attestation file is inert and left intact', t => {
   assert.equal(readFileSync(marker, 'utf8'), 'not an attestation');
 });
 
+test('read-only saved snapshots handle old ledgers and refuse interrupted or exclusive erasure', t => {
+  const f = fixture(t);
+  const gate = join(f.dir, '.captain-ledger-gate');
+  const interruption = join(f.dir, '.captain-ledger-erase-incomplete');
+  f.save();
+  assert.equal(f.maintenance.savedSnapshot('one').capacity.usedTasks, 0);
+  assert.ok(!existsSync(gate));
+  assert.equal(f.maintenance.preview().names.length, 1);
+  const module = new URL('../src/ledger-maintenance.ts', import.meta.url).href;
+  const exclusive = spawnSync('flock', ['-n', '-x', gate, process.execPath, '--input-type=module', '-e',
+    `import assert from 'node:assert/strict';
+     import { createLedgerMaintenance } from ${JSON.stringify(module)};
+     assert.throws(() => createLedgerMaintenance(process.argv[1]).savedSnapshot('one'), /maintenance is running/);`, f.dir]);
+  assert.equal(exclusive.status, 0, String(exclusive.stderr));
+  writeFileSync(interruption, 'captain-ledger-cutover-v1\n', { mode: 0o600 });
+  assert.throws(() => f.maintenance.savedSnapshot('one'), /erasure was interrupted/);
+  const preview = f.maintenance.preview();
+  assert.equal(preview.interrupted, true);
+  assert.equal(f.maintenance.erase(preview.digest), 1);
+  assert.deepEqual(f.maintenance.savedSnapshot('one').tasks, []);
+});
+
 test('coordination spans processes and releases an abandoned activation lease', async t => {
   const f = fixture(t);
   f.save();

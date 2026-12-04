@@ -15,7 +15,7 @@ import { captainPaths, loadConfig, saveConfig } from "./config.ts";
 import { createPajClient } from "./paj.ts";
 import { createTaskStore } from "./tasks.ts";
 import { createLedgerMaintenance, ERASE_PHRASE } from "./ledger-maintenance.ts";
-import { renderTaskView } from "./task-view.ts";
+import { renderHumanTasks, renderTaskView } from "./task-view.ts";
 import { listWorkspaces } from "./workspaces.ts";
 import { launchMain } from "./launch.ts";
 import { setCaptainInspection } from "./inspection.ts";
@@ -213,7 +213,7 @@ export function registerCaptain(
     }
     return failed("paj_catchup_in_progress");
   };
-  const taskView = async (
+  const refreshedTaskSnapshot = async (
     ctx: ExtensionContext,
     taskId?: string,
     signal?: AbortSignal,
@@ -239,9 +239,9 @@ export function registerCaptain(
             attemptedAt,
             pajRegistration: observed.self.id,
           };
-    const { tasks, capacity } = ledger(ctx).snapshot();
+    const snapshot = ledger(ctx).snapshot();
     const task = taskId
-      ? tasks.find((value) => value.id === taskId)
+      ? snapshot.tasks.find((value) => value.id === taskId)
       : undefined;
     if (taskId && !task)
       throw new Error(
@@ -249,20 +249,7 @@ export function registerCaptain(
           ? "Unknown Captain assignment in the saved ledger; refresh failed"
           : "Unknown Captain assignment",
       );
-    const header = {
-      freshness,
-      capacity,
-      guidance:
-        "Both remaining task slots and bytes matter. A new Pi session has a separate ledger for genuinely new work; never repeat uncertain work.",
-      evidence:
-        "An enqueue receipt is not execution. A result is a worker report, not verified success. Refresh covers the current Paj registration only. Earlier registrations are last known. No view attests conversation delivery or live activity.",
-    };
-    return renderTaskView(
-      header,
-      task ? [task] : tasks,
-      refreshedRegistration,
-      task,
-    );
+    return { ...snapshot, freshness, refreshedRegistration, task };
   };
   const activeChildTools = () =>
     pi.getActiveTools().filter((name) => CHILD_TOOLS.includes(name));
@@ -422,7 +409,23 @@ export function registerCaptain(
     "captain_tasks",
     "Summarize this Captain session’s durable assignments, freshness, and capacity. Use taskId for full details. A failed Paj refresh shows last-known state and does not acknowledge messages.",
     Type.Object({ taskId: Type.Optional(Type.String()) }),
-    (_id, params, ctx, signal) => taskView(ctx, params.taskId, signal),
+    async (_id, params, ctx, signal) => {
+      const { capacity, freshness, tasks, refreshedRegistration, task } =
+        await refreshedTaskSnapshot(ctx, params.taskId, signal);
+      return renderTaskView(
+        {
+          freshness,
+          capacity,
+          guidance:
+            "Both remaining task slots and bytes matter. A new Pi session has a separate ledger for genuinely new work; never repeat uncertain work.",
+          evidence:
+            "An enqueue receipt is not execution. A result is a worker report, not verified success. Refresh covers the current Paj registration only. Earlier registrations are last known. No view attests conversation delivery or live activity.",
+        },
+        task ? [task] : tasks,
+        refreshedRegistration,
+        task,
+      );
+    },
     true,
     { render: (view) => view },
   );
@@ -841,10 +844,11 @@ export function registerCaptain(
 
   pi.registerCommand("captain", {
     description:
-      "Enable Captain here; /captain off|status|settings|tasks|erase-ledgers",
+      "Enable Captain here; /captain off|status|settings|tasks [task-id]|erase-ledgers",
     handler: async (args, ctx) => {
       try {
         const action = args.trim() || "on";
+        const [command, taskId, ...extra] = action.split(/\s+/);
         if (action === "off") {
           cancelContinuity();
           await disable(ctx);
@@ -879,13 +883,38 @@ export function registerCaptain(
             ),
             "info",
           );
-        } else if (action === "tasks") {
-          if (!enabled || !activationLease) throw new Error("Captain is off");
-          const release = activationLease.retain();
-          try {
-            ctx.ui.notify((await taskView(ctx)).content[0].text, "info");
-          } finally {
-            release();
+        } else if (command === "tasks") {
+          if (extra.length) throw new Error("Usage: /captain tasks [task-id]");
+          const id = identity(ctx);
+          if (!enabled) {
+            const snapshot = maintenance.savedSnapshot(id);
+            const task = taskId
+              ? snapshot.tasks.find((value) => value.id === taskId)
+              : undefined;
+            if (taskId && !task)
+              throw new Error(
+                "Unknown Captain assignment in the saved ledger (last known; Captain is off)",
+              );
+            ctx.ui.notify(
+              renderHumanTasks({
+                ...snapshot,
+                task,
+                freshness: { status: "last_known", reason: "captain_off" },
+              }),
+              "info",
+            );
+          } else {
+            if (!activationLease) throw new Error("Captain session changed");
+            const start = generation;
+            const release = activationLease.retain();
+            try {
+              const snapshot = await refreshedTaskSnapshot(ctx, taskId);
+              if (!enabled || generation !== start || identity(ctx) !== id)
+                throw new Error("Captain session changed or is off");
+              ctx.ui.notify(renderHumanTasks(snapshot), "info");
+            } finally {
+              release();
+            }
           }
         } else if (action === "erase-ledgers") {
           if (ctx.mode !== "tui" || !ctx.hasUI || !ctx.isIdle()) {
@@ -933,7 +962,7 @@ export function registerCaptain(
           );
         } else
           ctx.ui.notify(
-            "Usage: /captain [on|off|status|settings|tasks|erase-ledgers]",
+            "Usage: /captain [on|off|status|settings|tasks [task-id]|erase-ledgers]",
             "warning",
           );
       } catch (error) {

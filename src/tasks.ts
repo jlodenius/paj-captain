@@ -193,6 +193,55 @@ function correlated(message: unknown, task: Task): message is PajMessage {
   );
 }
 
+const emptyLedger = (): Ledger => ({ version: 1, tasks: [] });
+
+function loadLedger(file: string, allowMissing: boolean): Ledger | undefined {
+  let descriptor;
+  try {
+    descriptor = fs.openSync(
+      file,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    );
+    const stat = fs.fstatSync(descriptor);
+    if (
+      !stat.isFile() ||
+      stat.size > MAX_BYTES ||
+      (stat.mode & 0o077) !== 0 ||
+      stat.uid !== process.getuid!() ||
+      stat.nlink !== 1
+    )
+      throw new Error("Unsafe ledger file");
+    return validate(JSON.parse(fs.readFileSync(descriptor, "utf8")));
+  } catch (error) {
+    if (allowMissing && errorCode(error) === "ENOENT") return undefined;
+    throw error;
+  } finally {
+    if (descriptor !== undefined) fs.closeSync(descriptor);
+  }
+}
+
+function snapshot(state: Ledger) {
+  const usedBytes = Buffer.byteLength(JSON.stringify(state));
+  return {
+    tasks: state.tasks,
+    capacity: {
+      usedTasks: state.tasks.length,
+      maxTasks: MAX_TASKS,
+      remainingTasks: MAX_TASKS - state.tasks.length,
+      usedBytes,
+      maxBytes: MAX_BYTES,
+      remainingBytes: Math.max(0, MAX_BYTES - usedBytes),
+    },
+  };
+}
+
+export function readSavedTaskSnapshot(file?: string) {
+  // The caller pins and validates the directory and coordinates with erasure.
+  return snapshot(
+    (file === undefined ? undefined : loadLedger(file, true)) ?? emptyLedger(),
+  );
+}
+
 export function createTaskStore(
   file: string,
   {
@@ -207,29 +256,7 @@ export function createTaskStore(
   const lock = `${file}.lock`;
   let initialized = false;
   function load(): Ledger {
-    let descriptor;
-    try {
-      descriptor = fs.openSync(
-        file,
-        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
-      );
-      const stat = fs.fstatSync(descriptor);
-      if (
-        !stat.isFile() ||
-        stat.size > MAX_BYTES ||
-        (stat.mode & 0o077) !== 0 ||
-        stat.uid !== process.getuid!() ||
-        stat.nlink !== 1
-      )
-        throw new Error("Unsafe ledger file");
-      return validate(JSON.parse(fs.readFileSync(descriptor, "utf8")));
-    } catch (error) {
-      if (errorCode(error) === "ENOENT" && !initialized)
-        return { version: 1, tasks: [] };
-      throw error;
-    } finally {
-      if (descriptor !== undefined) fs.closeSync(descriptor);
-    }
+    return loadLedger(file, !initialized) ?? emptyLedger();
   }
   function save(state: Ledger) {
     validate(state);
@@ -344,19 +371,7 @@ export function createTaskStore(
   return {
     snapshot() {
       securePath(file);
-      const state = load();
-      const usedBytes = Buffer.byteLength(JSON.stringify(state));
-      return {
-        tasks: state.tasks,
-        capacity: {
-          usedTasks: state.tasks.length,
-          maxTasks: MAX_TASKS,
-          remainingTasks: MAX_TASKS - state.tasks.length,
-          usedBytes,
-          maxBytes: MAX_BYTES,
-          remainingBytes: Math.max(0, MAX_BYTES - usedBytes),
-        },
-      };
+      return snapshot(load());
     },
     list() {
       securePath(file);

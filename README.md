@@ -52,8 +52,9 @@ Use GPT/Codex; Claude bridge does not provide full Captain behavior.
 In a main Paj-enabled Pi session, run `/reload`, then `/captain`.
 Check `/captain status`.
 Ask Captain to have an existing main agent run a project's tests, then look for the assignment
-in `/captain tasks`. Queued work is not proof of execution; *last known* means the task view
-is not current. `/captain off` stops coordination, not workers.
+in `/captain tasks`. Use `/captain tasks <task-id>` for retained details. Both views work while
+Captain is off and then show only the *last known* saved state. Queued work is not proof of
+execution. `/captain off` stops coordination, not workers.
 
 [paj-rc](https://github.com/jlodenius/paj-rc) shows a Captain badge;
 [paj-voice](https://github.com/jlodenius/paj-voice) can speak Captain's replies.

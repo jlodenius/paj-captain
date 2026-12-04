@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, existsSync, statSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, statSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { registerCaptain } from '../src/extension.ts';
 import { saveConfig, captainPaths, loadConfig } from '../src/config.ts';
 import { createLedgerMaintenance, ERASE_PHRASE } from '../src/ledger-maintenance.ts';
+import { createTaskStore } from '../src/tasks.ts';
 
 const Type = Object.fromEntries(['Object', 'String', 'Optional', 'Array', 'Boolean']
   .map(name => [name, value => ({ type: name, value })]));
@@ -643,10 +644,12 @@ test('task views show capacity, questions, uncertainty, reported results and las
   assert.equal(older.tasks[0].freshness, 'last_known');
   historyFailed = true;
   await f.command('tasks');
-  const saved = JSON.parse(f.notices.at(-1)[0]);
-  assert.equal(saved.freshness.status, 'last_known');
-  assert.equal(saved.freshness.reason, 'paj_read_failed');
-  assert.deepEqual(saved.tasks, older.tasks);
+  const [saved, level] = f.notices.at(-1);
+  assert.equal(level, 'info');
+  assert.match(saved, /^Captain tasks — last known \(paj read failed\)/);
+  assert.ok(saved.includes(task.id));
+  assert.match(saved, /result reported; request enqueue uncertain; 1 unanswered; 1 uncertain reply/);
+  assert.match(saved, /report: Review reported with caveats/);
   historyFailed = false;
   recordFailed = true;
   const unrecorded = JSON.parse((await f.tool('captain_tasks')).content[0].text);
@@ -662,6 +665,111 @@ test('task views show capacity, questions, uncertainty, reported results and las
   await assert.rejects(f.tool('captain_reply', { taskId: task.id, questionId, answer: 'Retry.' }), /Paj unavailable/);
   await f.command('off');
   await assert.rejects(f.tool('captain_tasks'), /disabled/);
+});
+
+test('the human list puts attention first and shows exact retained detail, even while off', async t => {
+  let readCalls = 0;
+  let storeOpens = 0;
+  let shouldSend = true;
+  const f = fixture(t, {
+    createTaskStore: file => { storeOpens++; return createTaskStore(file); },
+    client: {
+      readPage: async () => { readCalls++; return { status: 'ok', nextCursor: '0', hasMore: false, messages: [] }; },
+      send: async args => {
+        if (!shouldSend) throw new Error('Dispatch timed out');
+        return { ...args, id: '30000000-0000-4000-8000-000000000001',
+          from: { id: self.id, name: self.name }, to: worker.id, createdAtMs: 1 };
+      },
+    },
+  });
+  const activeTools = f.pi.getActiveTools();
+  await f.command('tasks');
+  assert.match(f.notices.at(-1)[0], /^Captain tasks — last known .*\n0 tracked.*\nNo saved assignments/);
+  assert.ok(!existsSync(f.paths.stateDir));
+  assert.ok(!existsSync(f.paths.configFile));
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.busActivity, []);
+  assert.deepEqual(f.entries, []);
+  assert.equal(storeOpens, 0);
+  assert.equal(readCalls, 0);
+  await f.command('on');
+  const queued = (await f.tool('captain_delegate', { recipient: worker.id, assignment: 'Queued.' }, 'first')).details;
+  shouldSend = false;
+  const assignment = `Review thoroughly.\n${'Long '.repeat(60)}full retained tail`;
+  const uncertain = (await f.tool('captain_delegate', { recipient: worker.id, assignment }, 'second')).details;
+  await f.command('tasks');
+  const list = f.notices.at(-1)[0];
+  assert.match(list, /refreshed for the current Paj registration\n2 tracked · 1 needs attention/);
+  assert.match(list, /request enqueue uncertain/);
+  assert.ok(list.indexOf(uncertain.id) < list.indexOf(queued.id));
+  assert.doesNotMatch(list, /full retained tail/);
+  await f.command(`tasks   ${uncertain.id}  `);
+  assert.match(f.notices.at(-1)[0], /refreshed for the current Paj registration/);
+  assert.match(f.notices.at(-1)[0], /full retained tail/);
+  assert.ok(!f.notices.at(-1)[0].includes(queued.id));
+
+  await f.command('off');
+  const file = join(f.paths.stateDir, `${ownPiId}.json`);
+  const ledger = JSON.parse(readFileSync(file, 'utf8'));
+  const retained = ledger.tasks.find(task => task.id === uncertain.id);
+  retained.status = 'prepared';
+  retained.events = [1, 2, 3].map(n => ({
+    id: `30000000-0000-4000-8000-${String(n + 10).padStart(12, '0')}`,
+    from: { id: worker.id, name: worker.name }, to: self.id, taskId: retained.id,
+    kind: 'update', createdAtMs: n, text: `${'x'.repeat(12000)}retained update ${n}`,
+  }));
+  writeFileSync(file, JSON.stringify(ledger));
+  const savedBytes = readFileSync(file);
+  const savedMtime = statSync(file).mtimeMs;
+  const names = readdirSync(f.paths.stateDir);
+  const activity = [readCalls, storeOpens, f.calls.length, f.busActivity.length, f.entries.length];
+  await f.command(`tasks ${uncertain.id}`);
+  const detail = f.notices.at(-1)[0];
+  assert.match(detail, /^Captain tasks — last known \(Captain is off; saved ledger only\)/);
+  assert.match(detail, /request prepared/);
+  assert.match(detail, /full retained tail/);
+  assert.match(detail, /Dispatch timed out/);
+  assert.ok(Buffer.byteLength(detail) > 32768);
+  assert.match(detail, /retained update 3/);
+  assert.doesNotMatch(detail, /fullOutputPath/);
+  await f.command('tasks unknown');
+  assert.match(f.notices.at(-1)[0], /Unknown Captain assignment in the saved ledger/);
+  await f.command('tasks too many');
+  assert.match(f.notices.at(-1)[0], /Usage: \/captain tasks \[task-id\]/);
+  f.ctx.sessionManager.getSessionId = () => 'another-Pi-session';
+  await f.command('tasks');
+  assert.match(f.notices.at(-1)[0], /0 tracked/);
+  assert.deepEqual([readCalls, storeOpens, f.calls.length, f.busActivity.length, f.entries.length], activity);
+  assert.deepEqual(readdirSync(f.paths.stateDir), names);
+  assert.deepEqual(readFileSync(file), savedBytes);
+  assert.equal(statSync(file).mtimeMs, savedMtime);
+  assert.deepEqual(f.pi.getActiveTools(), activeTools);
+  await assert.rejects(f.tool('captain_tasks'), /disabled/);
+  assert.equal(createLedgerMaintenance(f.paths.stateDir).preview().tasks, 2);
+});
+
+test('a human refresh retains its maintenance lease and cannot display old data after off', async t => {
+  let markStarted;
+  let finishPage;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const f = fixture(t, { client: { readPage: async () => {
+    markStarted();
+    return new Promise(resolve => { finishPage = resolve; });
+  } } });
+  await f.command('on');
+  const task = (await f.tool('captain_delegate', { recipient: worker.id, assignment: 'Review.' })).details;
+  const pending = f.command(`tasks ${task.id}`);
+  await started;
+  await f.command('off');
+  const maintenance = createLedgerMaintenance(f.paths.stateDir);
+  assert.throws(() => maintenance.preview(), /finishing an operation/);
+  await f.command('tasks');
+  assert.match(f.notices.at(-1)[0], /last known/);
+  finishPage({ status: 'ok', hasMore: false, nextCursor: '0', messages: [] });
+  await pending;
+  assert.match(f.notices.at(-1)[0], /session changed or is off/);
+  assert.ok(!f.notices.at(-1)[0].includes(task.id));
+  assert.equal(maintenance.preview().tasks, 1);
 });
 
 test('indexed refresh resumes bounded backlog and fails closed on a source gap without legacy fallback', async t => {

@@ -3,7 +3,12 @@ import { opendir, lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { MAX_BYTES, securePath, validate } from "./tasks.ts";
+import {
+  MAX_BYTES,
+  readSavedTaskSnapshot,
+  securePath,
+  validate,
+} from "./tasks.ts";
 import { errorCode } from "./types.ts";
 
 const ledgerName = /^[a-zA-Z0-9_-]{1,160}\.json$/;
@@ -33,7 +38,7 @@ function safeFile(fd: number, file: string) {
 function lock(file: string, exclusive: boolean, create: boolean, busy: string) {
   const fd = fs.openSync(
     file,
-    fs.constants.O_RDWR |
+    (exclusive || create ? fs.constants.O_RDWR : fs.constants.O_RDONLY) |
       fs.constants.O_NOFOLLOW |
       fs.constants.O_NONBLOCK |
       (create ? fs.constants.O_CREAT : 0),
@@ -294,17 +299,56 @@ export function createLedgerMaintenance(dir: string) {
       fs.closeSync(fd);
     }
   }
+  const maintenanceRunning =
+    "Captain ledger maintenance is running; retry when it finishes";
   return {
+    savedSnapshot(sessionId: string) {
+      const name = `${sessionId}.json`;
+      if (!ledgerName.test(name))
+        throw new Error("Invalid Pi session identity");
+      let fd;
+      try {
+        fd = openDirectory(false);
+      } catch (error) {
+        if (errorCode(error) === "ENOENT") return readSavedTaskSnapshot();
+        throw error;
+      }
+      try {
+        const base = anchored(fd);
+        const file = join(base, gate);
+        const read = () => {
+          if (eraseInterrupted(base))
+            throw new Error(
+              "Captain ledger erasure was interrupted; rerun /captain erase-ledgers while off to review and finish",
+            );
+          const snapshot = readSavedTaskSnapshot(join(base, name));
+          if (
+            snapshot.tasks.some((task) => task.ownerPiSessionId !== sessionId)
+          )
+            throw new Error("Ledger belongs to another Captain session");
+          return snapshot;
+        };
+        // Legacy ledgers may have no gate. An eraser must create it before changing
+        // any ledger, so discard that unlocked read if a gate has since appeared.
+        if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
+          const snapshot = read();
+          if (!fs.lstatSync(file, { throwIfNoEntry: false })) return snapshot;
+        }
+        const release = lock(file, false, false, maintenanceRunning);
+        try {
+          return read();
+        } finally {
+          release();
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    },
     lease(expectedEpoch?: string) {
       const fd = openDirectory(true);
       try {
         const base = anchored(fd);
-        const release = lock(
-          join(base, gate),
-          false,
-          true,
-          "Captain ledger maintenance is running; retry when it finishes",
-        );
+        const release = lock(join(base, gate), false, true, maintenanceRunning);
         try {
           if (eraseInterrupted(base))
             throw new Error(

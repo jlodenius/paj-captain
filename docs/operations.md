@@ -9,11 +9,16 @@ owning main. Captain requires Paj's `paj:captain-inspection:v1` handshake:
 `{ enabled, piSessionId, reply }`. Paj replies synchronously with a registry-update promise; Captain
 awaits it before activation or completing revocation. Missing or rejected permission fails closed.
 
-Use `/captain status`, `/captain settings`, and `/captain tasks` to inspect state. The task view
-shows unanswered questions, uncertain sends and replies, reported outcomes, and remaining slots
-and bytes in this Pi session’s ledger. If Paj refresh fails, the view labels saved data as last
-known. Use `captain_tasks` with an exact task ID for full retained details. An enqueue or a worker
-report does not verify execution or success.
+Use `/captain status`, `/captain settings`, and `/captain tasks` to inspect state. The task list
+puts assignments needing attention first and shows unanswered questions, uncertain sends and
+replies, reported outcomes, and remaining slots and bytes. Use `/captain tasks <task-id>` for full
+retained details. Both task commands work while Captain is off: they read only this Pi session’s
+saved ledger and label it *last known*, without contacting Paj, writing files, enabling Captain,
+or starting a model turn. If ledger erasure is running or interrupted, the saved view refuses to
+read. While Captain is on, the commands try to refresh; failed refreshes and
+earlier Paj registrations are also labeled last known. The model tool `captain_tasks` remains
+available only while Captain is on. An enqueue or a worker report does not verify execution or
+success.
 
 Captain reads bounded pages without acknowledging messages and saves progress with the
 observations, so another refresh can continue a backlog. An incomplete read or history gap
